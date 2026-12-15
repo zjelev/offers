@@ -1,0 +1,16 @@
+name = "offers-worker"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+# Адресът на страницата в GitHub Pages (без / накрая). Няколко адреса се разделят със запетая.
+# Пример: "https://zjelev.github.io,http://localhost:8080"
+ALLOWED_ORIGIN = "https://zjelev.github.io"
+
+# Модел на Gemini. Може да се смени без промяна в кода.
+GEMINI_MODEL = "gemini-3.8-flash"
+
+# Тайните НЕ се пишат тук. Задават се с:
+#   npx wrangler secret put GEMINI_API_KEY
+#   npx wrangler secret put APP_PASSWORD
+#   npx wrangler secret put TOKEN_SECRET   (по желание)

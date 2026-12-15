@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="bg">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Генератор на оферти за ел. табла</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚡</text></svg>" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="bolt">⚡</span> <span id="brandName">Оферти за ел. табла</span></div>
+    <button id="logoutBtn" class="btn ghost small" hidden>Изход</button>
+  </header>
+
+  <!-- Вход -->
+  <main id="loginView" class="view center">
+    <form id="loginForm" class="card login">
+      <h1>Вход</h1>
+      <p class="muted">Въведете паролата за достъп до генератора на оферти.</p>
+      <label for="password">Парола</label>
+      <input id="password" type="password" autocomplete="current-password" required autofocus />
+      <button class="btn primary" type="submit">Вход</button>
+      <p id="loginError" class="error" hidden></p>
+    </form>
+  </main>
+
+  <!-- Работна зона -->
+  <main id="appView" class="view" hidden>
+    <section id="uploadCard" class="card">
+      <h2>1. Спецификация от клиента</h2>
+      <label id="dropzone" class="dropzone" for="fileInput">
+        <input id="fileInput" type="file" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden />
+        <div class="dz-icon">📄</div>
+        <div><strong>Изберете файл</strong> или го пуснете тук</div>
+        <div class="muted small">Word (.docx) или PDF, до 20 MB</div>
+        <div id="fileName" class="file-name" hidden></div>
+      </label>
+      <label for="notes">Допълнителни указания (по желание)</label>
+      <textarea id="notes" rows="2" placeholder="Напр. клиентът предпочита Schneider Electric; включи монтаж на обект в Пловдив."></textarea>
+      <button id="analyzeBtn" class="btn primary" disabled>Анализирай и подготви оферта</button>
+    </section>
+
+    <section id="chatCard" class="card" hidden>
+      <h2>2. Разговор с AI</h2>
+      <div id="messages" class="messages" aria-live="polite"></div>
+      <form id="chatForm" class="chat-input">
+        <textarea id="chatText" rows="2" placeholder="Напишете съобщение или поискайте промяна в офертата…"></textarea>
+        <button class="btn primary" type="submit">Изпрати</button>
+      </form>
+    </section>
+
+    <section id="offerCard" class="card" hidden>
+      <div class="offer-head">
+        <h2>3. Оферта</h2>
+        <div class="actions">
+          <button id="docxBtn" class="btn primary">⬇ Word</button>
+          <button id="pdfBtn" class="btn primary">⬇ PDF</button>
+        </div>
+      </div>
+      <p class="muted small">Всички полета могат да се редактират. Цените са ориентировъчни, предложени от AI – проверете ги преди изпращане.</p>
+      <div id="offerEditor"></div>
+      <div class="bottom-actions">
+        <button id="newBtn" class="btn ghost">Нова оферта</button>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="config.js"></script>
+  <script src="vendor/mammoth.browser.min.js" defer></script>
+  <script src="vendor/docx.iife.js" defer></script>
+  <script src="vendor/pdfmake.min.js" defer></script>
+  <script src="vendor/vfs_fonts.js" defer></script>
+  <script src="app.js" defer></script>
+</body>
+</html>
