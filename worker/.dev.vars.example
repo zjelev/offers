@@ -1,0 +1,5 @@
+# Копирайте този файл като .dev.vars за локално стартиране (npx wrangler dev).
+# .dev.vars НЕ се качва в GitHub.
+GEMINI_API_KEY=поставете-ключа-тук
+APP_PASSWORD=демо-парола
+ALLOWED_ORIGIN=http://localhost:8080
