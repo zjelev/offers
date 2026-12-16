@@ -202,7 +202,8 @@
       setStatus(`Готово за ${Math.round((Date.now() - t0) / 1000)} с.${usage ? ` Модел ${usage.model}, ${usage.promptTokens.toLocaleString("bg-BG")} входни и ${usage.outputTokens.toLocaleString("bg-BG")} изходни токена.` : ""} Прегледайте разчетените апарати и поправете, ако е нужно.`);
     } catch (err) {
       console.error(err);
-      setStatus("Грешка: " + err.message);
+      const busy = /претоварен|лимит/i.test(err.message);
+      setStatus("Грешка: " + err.message + (busy ? " Бутонът „Разчети с AI“ е готов за нов опит; плочките ще се подготвят отново." : ""));
     } finally {
       $("dgSend").disabled = false;
     }

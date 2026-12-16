@@ -307,22 +307,65 @@ async function handleExtract(request, env, cors) {
 
 // ---------------------------------------------------------------- Заявка към Gemini
 
-async function callGemini(env, payload) {
-  const model = env.GEMINI_MODEL || "gemini-3.8-flash";
-  const res = await fetch(`${GEMINI_BASE}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-    method: "POST",
-    headers: { "x-goog-api-key": env.GEMINI_API_KEY, "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
+// Временни грешки (претоварен модел) – повтаряме със същия модел след пауза.
+const TRANSIENT_STATUSES = [500, 503, 504];
+const RETRY_DELAYS_MS = [2000, 5000]; // паузи преди 2-ри и 3-ти опит с основния модел
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  if (!res.ok) {
-    const status = res.status === 429 ? 429 : 502;
-    const msg =
-      res.status === 429
-        ? "Достигнат е лимитът на заявки към Gemini. Опитайте отново след малко."
-        : `Грешка от Gemini (${res.status}): ${await errorText(res)}`;
-    throw new HttpError(status, msg);
+function modelList(env) {
+  const primary = env.GEMINI_MODEL || "gemini-3.8-flash";
+  const fallbacks = String(env.GEMINI_FALLBACK_MODELS ?? "gemini-3.6-flash,gemini-3.5-flash-lite")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return [...new Set([primary, ...fallbacks])];
+}
+
+// Изпраща заявката с повторни опити и резервни модели:
+// - 500/503/504: до 3 опита с основния модел (паузи 2 и 5 с), до 2 опита с всеки резервен;
+// - 429 (лимит на модела) или 404 (моделът го няма): веднага към следващия модел;
+// - друга грешка (напр. 400): спира веднага.
+async function fetchGemini(env, payload) {
+  const models = modelList(env);
+  const body = JSON.stringify(payload);
+  let last = null;
+  const tried = [];
+  for (const [mi, model] of models.entries()) {
+    const attempts = mi === 0 ? RETRY_DELAYS_MS.length + 1 : 2;
+    for (let a = 0; a < attempts; a++) {
+      if (a > 0) await sleep((RETRY_DELAYS_MS[a - 1] || 2000) + Math.floor(Math.random() * 500));
+      const res = await fetch(`${GEMINI_BASE}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+        method: "POST",
+        headers: { "x-goog-api-key": env.GEMINI_API_KEY, "Content-Type": "application/json" },
+        body,
+      });
+      if (res.ok) return { res, model };
+      last = { status: res.status, text: await errorText(res), model };
+      if (!tried.includes(model)) tried.push(model);
+      console.warn(`Gemini ${model} опит ${a + 1}: ${res.status} ${last.text}`);
+      if (TRANSIENT_STATUSES.includes(res.status)) continue;
+      if (res.status === 429 || res.status === 404) break;
+      throw new HttpError(502, `Грешка от Gemini (${res.status}): ${last.text}`);
+    }
   }
+  const names = tried.join(", ");
+  if (last && TRANSIENT_STATUSES.includes(last.status)) {
+    throw new HttpError(
+      503,
+      `Gemini е претоварен в момента (опитахме няколко пъти с ${names}). Това обикновено е временно – опитайте отново след 1–2 минути.`,
+    );
+  }
+  if (last && last.status === 429) {
+    throw new HttpError(
+      429,
+      `Достигнат е лимитът на заявки към Gemini (${names}). Изчакайте минута; ако е изчерпан дневният лимит на безплатния план – опитайте утре или включете billing.`,
+    );
+  }
+  throw new HttpError(502, `Грешка от Gemini (${last?.status}): ${last?.text || "няма отговор"}`);
+}
+
+async function callGemini(env, payload) {
+  const { res, model } = await fetchGemini(env, payload);
 
   const data = await res.json();
   const candidate = data.candidates?.[0];
