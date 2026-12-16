@@ -7,14 +7,20 @@
 //   POST /api/login   { password }                 -> { token, expiresAt }
 //   POST /api/upload  (тяло = PDF файла)             -> { fileUri, mimeType }
 //   POST /api/chat    { contents: [...] }          -> { status, message, questions?, offer? }
+//   POST /api/extract { images: [...], notes? }    -> { panels, issues, drawing, usage }
+//                     (еднолинейна схема, нарязана на плочки в браузъра)
 
 import { SYSTEM_PROMPT, RESPONSE_SCHEMA } from "./prompt.js";
+import { DIAGRAM_PROMPT, DIAGRAM_SCHEMA } from "./prompt-diagram.js";
 
 const GEMINI_BASE = "https://generativelanguage.googleapis.com";
 const TOKEN_TTL_SECONDS = 12 * 60 * 60; // 12 часа
 const MAX_UPLOAD_BYTES = 20 * 1024 * 1024; // 20 MB
 const MAX_CHAT_BYTES = 3 * 1024 * 1024; // 3 MB (Word се изпраща като текст)
 const MAX_TURNS = 40;
+const MAX_EXTRACT_BYTES = 18 * 1024 * 1024; // Gemini приема до 20 MB вградени данни в една заявка
+const MAX_IMAGES = 40;
+const IMAGE_MIMES = ["image/png", "image/jpeg", "image/webp"];
 
 export default {
   async fetch(request, env) {
@@ -53,6 +59,9 @@ export default {
         case "/api/chat":
           await requireAuth(request, env);
           return await handleChat(request, env, cors);
+        case "/api/extract":
+          await requireAuth(request, env);
+          return await handleExtract(request, env, cors);
         default:
           return json({ error: "Няма такъв адрес." }, 404, cors);
       }
@@ -230,19 +239,80 @@ async function handleChat(request, env, cors) {
   const body = await readJson(request, MAX_CHAT_BYTES);
   const contents = validateContents(body.contents);
 
+  const { parsed, text } = await callGemini(env, {
+    systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+    contents,
+    generationConfig: {
+      temperature: 0.3,
+      responseMimeType: "application/json",
+      responseJsonSchema: RESPONSE_SCHEMA,
+    },
+  });
+
+  // raw се пази от браузъра и се изпраща обратно като история на разговора.
+  return json({ ...parsed, raw: text }, 200, cors);
+}
+
+// ---------------------------------------------------------------- Еднолинейна схема
+
+async function handleExtract(request, env, cors) {
+  const body = await readJson(request, MAX_EXTRACT_BYTES);
+  const images = Array.isArray(body.images) ? body.images : [];
+  if (images.length === 0 || images.length > MAX_IMAGES) {
+    throw new HttpError(400, `Очакват се от 1 до ${MAX_IMAGES} изображения.`);
+  }
+
+  const parts = [{ text: "Чертожен лист с еднолинейна схема, разрязан на плочки:" }];
+  images.forEach((img, i) => {
+    if (!img || !IMAGE_MIMES.includes(img.mimeType) || typeof img.data !== "string" || !img.data) {
+      throw new HttpError(400, `Невалидно изображение №${i + 1}.`);
+    }
+    if (typeof img.label === "string" && img.label) parts.push({ text: img.label.slice(0, 300) });
+    parts.push({
+      inlineData: { mimeType: img.mimeType, data: img.data },
+      // Прегледът стига със средна резолюция; плочките се пращат с най-високата,
+      // за да се четат дребните надписи на апаратите.
+      mediaResolution: { level: img.overview ? "MEDIA_RESOLUTION_MEDIUM" : "MEDIA_RESOLUTION_ULTRA_HIGH" },
+    });
+  });
+  const notes = typeof body.notes === "string" ? body.notes.trim().slice(0, 2000) : "";
+  parts.push({
+    text:
+      "Извлечи всички табла и апарати от листа по зададената схема." +
+      (notes ? `\nДопълнителни указания от потребителя: ${notes}` : ""),
+  });
+
+  const ask = () =>
+    callGemini(env, {
+      systemInstruction: { parts: [{ text: DIAGRAM_PROMPT }] },
+      contents: [{ role: "user", parts }],
+      generationConfig: {
+        responseMimeType: "application/json",
+        responseJsonSchema: DIAGRAM_SCHEMA,
+      },
+    });
+  let result;
+  try {
+    result = await ask();
+  } catch (err) {
+    // Ако избраният модел не приема ULTRA_HIGH за отделни части, опитваме веднъж с HIGH.
+    if (!(err instanceof HttpError) || err.status !== 502 || !/resolution/i.test(err.message)) throw err;
+    for (const p of parts) if (p.mediaResolution?.level === "MEDIA_RESOLUTION_ULTRA_HIGH") p.mediaResolution.level = "MEDIA_RESOLUTION_HIGH";
+    result = await ask();
+  }
+  const { parsed, usage } = result;
+
+  return json({ ...parsed, usage }, 200, cors);
+}
+
+// ---------------------------------------------------------------- Заявка към Gemini
+
+async function callGemini(env, payload) {
   const model = env.GEMINI_MODEL || "gemini-3.8-flash";
   const res = await fetch(`${GEMINI_BASE}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
     method: "POST",
     headers: { "x-goog-api-key": env.GEMINI_API_KEY, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-      contents,
-      generationConfig: {
-        temperature: 0.3,
-        responseMimeType: "application/json",
-        responseJsonSchema: RESPONSE_SCHEMA,
-      },
-    }),
+    body: JSON.stringify(payload),
   });
 
   if (!res.ok) {
@@ -265,6 +335,9 @@ async function handleChat(request, env, cors) {
     const reason = candidate?.finishReason || data.promptFeedback?.blockReason || "няма отговор";
     throw new HttpError(502, `Gemini не върна отговор (${reason}).`);
   }
+  if (candidate?.finishReason === "MAX_TOKENS") {
+    throw new HttpError(502, "Отговорът на Gemini е твърде дълъг и е прекъснат. Опитайте с по-малко табла на лист.");
+  }
 
   let parsed;
   try {
@@ -273,8 +346,13 @@ async function handleChat(request, env, cors) {
     throw new HttpError(502, "Gemini върна неочакван формат. Опитайте отново.");
   }
 
-  // raw се пази от браузъра и се изпраща обратно като история на разговора.
-  return json({ ...parsed, raw: text }, 200, cors);
+  const u = data.usageMetadata || {};
+  const usage = {
+    model,
+    promptTokens: u.promptTokenCount || 0,
+    outputTokens: (u.candidatesTokenCount || 0) + (u.thoughtsTokenCount || 0),
+  };
+  return { parsed, text, usage };
 }
 
 function validateContents(contents) {

@@ -28,7 +28,11 @@
   <!-- Работна зона -->
   <main id="appView" class="view" hidden>
     <section id="uploadCard" class="card">
-      <h2>1. Спецификация от клиента</h2>
+      <h2>1. Документ от клиента</h2>
+      <div class="modes" role="radiogroup">
+        <label class="mode"><input type="radio" name="mode" value="offer" checked /> <span><strong>Спецификация → оферта</strong><br /><small class="muted">Word или PDF със списък/описание; AI задава въпроси и прави оферта.</small></span></label>
+        <label class="mode"><input type="radio" name="mode" value="diagram" /> <span><strong>Еднолинейна схема на табла (PDF)</strong><br /><small class="muted">Спецификация, клеми, проводници, табелки, разположение, монтажна схема и КСС (Schneider / ABB / Siemens).</small></span></label>
+      </div>
       <label id="dropzone" class="dropzone" for="fileInput">
         <input id="fileInput" type="file" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden />
         <div class="dz-icon">📄</div>
@@ -38,7 +42,40 @@
       </label>
       <label for="notes">Допълнителни указания (по желание)</label>
       <textarea id="notes" rows="2" placeholder="Напр. клиентът предпочита Schneider Electric; включи монтаж на обект в Пловдив."></textarea>
-      <button id="analyzeBtn" class="btn primary" disabled>Анализирай и подготви оферта</button>
+      <div class="row-actions">
+        <button id="analyzeBtn" class="btn primary" disabled>Анализирай и подготви оферта</button>
+        <label id="jsonLoad" class="btn ghost small" hidden title="Зарежда вече разчетени данни (JSON) без заявка към AI">Зареди разчетени данни (JSON)
+          <input id="dgLoadJson" type="file" accept=".json,application/json" hidden />
+        </label>
+      </div>
+    </section>
+
+    <section id="diagramCard" class="card" hidden>
+      <h2>2. Лист за разчитане</h2>
+      <div class="dg-controls">
+        <label>Страница <input id="dgPage" type="number" min="1" value="1" /> <span id="dgPages" class="muted"></span></label>
+        <button id="dgRotL" class="btn ghost small" title="Завърти наляво">↺ 90°</button>
+        <button id="dgRotR" class="btn ghost small" title="Завърти надясно">↻ 90°</button>
+        <button id="dgSend" class="btn primary">Разчети с AI</button>
+      </div>
+      <p id="dgStatus" class="muted small"></p>
+      <div id="dgPreview" class="dg-preview"></div>
+      <p class="muted small">Gemini смалява цяла PDF страница до ~3000 px и дребните надписи на апаратите стават нечетливи. Затова листът се реже на плочки (сините правоъгълници), които се изпращат с висока резолюция в една заявка.</p>
+    </section>
+
+    <section id="resultCard" class="card" hidden>
+      <div class="offer-head">
+        <h2>3. Резултати</h2>
+        <div class="actions">
+          <button id="dgCsv" class="btn ghost small" title="Текущият раздел като CSV за Excel">⬇ CSV</button>
+          <button id="dgJson" class="btn ghost small" title="Разчетените данни – за повторно зареждане">⬇ JSON</button>
+          <button id="dgPdf" class="btn primary small">⬇ PDF (всичко)</button>
+          <button id="dgOffer" class="btn primary small">→ Към офертата</button>
+        </div>
+      </div>
+      <div id="dgPanels" class="dg-panels"></div>
+      <div id="dgTabs" class="tabs"></div>
+      <div id="dgResult"></div>
     </section>
 
     <section id="chatCard" class="card" hidden>
@@ -52,7 +89,7 @@
 
     <section id="offerCard" class="card" hidden>
       <div class="offer-head">
-        <h2>3. Оферта</h2>
+        <h2>4. Оферта</h2>
         <div class="actions">
           <button id="docxBtn" class="btn primary">⬇ Word</button>
           <button id="pdfBtn" class="btn primary">⬇ PDF</button>
@@ -74,5 +111,8 @@
   <script src="vendor/pdfmake.min.js" defer></script>
   <script src="vendor/vfs_fonts.js" defer></script>
   <script src="app.js" defer></script>
+  <script src="diagram-core.js" defer></script>
+  <script src="catalog.js" defer></script>
+  <script src="diagram-ui.js" defer></script>
 </body>
 </html>
