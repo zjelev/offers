@@ -175,3 +175,38 @@ table.items .total { text-align: right; white-space: nowrap; padding-top: 10px; 
   table.items .idx { display: none; }
   .msg { max-width: 100%; }
 }
+
+/* ---------- Режим „Еднолинейна схема“ ---------- */
+.modes { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 4px 0 12px; }
+.mode { display: flex; gap: 8px; align-items: flex-start; border: 1px solid var(--line); border-radius: 8px; padding: 10px; cursor: pointer; font-weight: 400; margin: 0; }
+.mode input { width: auto; margin-top: 3px; }
+.mode:has(input:checked) { border-color: var(--primary); background: #f3f7fe; }
+.row-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+.row-actions .btn { margin: 0; }
+label.btn { display: inline-block; margin: 0; }
+.dg-controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.dg-controls label { display: flex; gap: 6px; align-items: center; margin: 0; }
+.dg-controls input[type="number"] { width: 70px; }
+.dg-preview { position: relative; display: inline-block; max-width: 100%; overflow: auto; border: 1px solid var(--line); margin-top: 8px; }
+.dg-preview canvas { display: block; }
+.tile-grid { position: absolute; inset: 0; pointer-events: none; }
+.tile-grid div { position: absolute; border: 1px solid rgba(31, 95, 191, 0.55); background: rgba(31, 95, 191, 0.04); }
+.dg-panels { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+.tabs { display: flex; gap: 2px; flex-wrap: wrap; border-bottom: 2px solid var(--line); margin-bottom: 12px; }
+.tab { font: inherit; background: none; border: none; padding: 8px 12px; cursor: pointer; color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -2px; }
+.tab.active { color: var(--primary); border-bottom-color: var(--primary); font-weight: 600; }
+.table-wrap { overflow: auto; max-height: 70vh; border: 1px solid var(--line); border-radius: 6px; }
+table.grid { border-collapse: collapse; width: 100%; font-size: 0.85rem; }
+table.grid th { position: sticky; top: 0; background: #1f3a64; color: #fff; text-align: left; padding: 6px 8px; white-space: nowrap; }
+table.grid td { border-top: 1px solid var(--line); padding: 4px 8px; vertical-align: top; }
+table.grid tr.low td { background: #fff4d6; }
+table.grid td input { padding: 3px 5px; min-width: 60px; font-size: 0.85rem; }
+.checks li.warn { color: #9a5b00; }
+.checks li.info { color: var(--muted); }
+.svgbox { overflow: auto; border: 1px solid var(--line); border-radius: 6px; margin-bottom: 12px; background: #fff; }
+.svgbox svg { display: block; max-width: 100%; height: auto; }
+.svgbox.wide svg { max-width: none; width: 1400px; }
+.kss-head { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+.kss-head select { width: auto; }
+.totals-line { text-align: right; }
+@media (max-width: 700px) { .modes { grid-template-columns: 1fr; } }

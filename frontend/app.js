@@ -223,11 +223,35 @@
     return text;
   }
 
+  function mode() {
+    return document.querySelector('input[name="mode"]:checked')?.value || "offer";
+  }
+  document.querySelectorAll('input[name="mode"]').forEach((r) =>
+    r.addEventListener("change", () => {
+      const dg = mode() === "diagram";
+      $("analyzeBtn").textContent = dg ? "Покажи листа за разчитане" : "Анализирай и подготви оферта";
+      $("jsonLoad").hidden = !dg;
+      $("notes").placeholder = dg
+        ? "Напр. на листа има 2 табла; кабелите са СВТ; таблото е за вграждане."
+        : "Напр. клиентът предпочита Schneider Electric; включи монтаж на обект в Пловдив.";
+    }),
+  );
+
   $("analyzeBtn").addEventListener("click", async () => {
     if (!state.file || state.busy) return;
     const file = state.file;
     const notes = $("notes").value.trim();
+    if (mode() === "diagram") {
+      if (!(file.name.toLowerCase().endsWith(".pdf") || file.type === "application/pdf")) {
+        toast("Еднолинейната схема трябва да е PDF.");
+        return;
+      }
+      window.DiagramUI.start(file, notes);
+      return;
+    }
     setBusy(true);
+    $("diagramCard").hidden = true;
+    $("resultCard").hidden = true;
     $("chatCard").hidden = false;
     $("messages").innerHTML = "";
     $("offerCard").hidden = true;
@@ -552,6 +576,8 @@
     $("messages").innerHTML = "";
     $("chatCard").hidden = true;
     $("offerCard").hidden = true;
+    $("diagramCard").hidden = true;
+    $("resultCard").hidden = true;
     window.scrollTo({ top: 0, behavior: "smooth" });
   });
 
@@ -815,5 +841,5 @@
   } catch {}
 
   // За тестове/отстраняване на грешки
-  window.__offers = { state, setOffer, buildPdf, buildDocx };
+  window.__offers = { state, setOffer, buildPdf, buildDocx, api };
 })();
