@@ -21,9 +21,10 @@ const MAX_TURNS = 40;
 const MAX_EXTRACT_BYTES = 18 * 1024 * 1024; // Gemini приема до 20 MB вградени данни в една заявка
 const MAX_IMAGES = 40;
 const IMAGE_MIMES = ["image/png", "image/jpeg", "image/webp"];
+const KEEPALIVE_MS = 10 * 1000;
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const cors = corsHeaders(request, env);
 
     if (request.method === "OPTIONS") {
@@ -61,7 +62,7 @@ export default {
           return await handleChat(request, env, cors);
         case "/api/extract":
           await requireAuth(request, env);
-          return await handleExtract(request, env, cors);
+          return await handleExtract(request, env, cors, ctx);
         default:
           return json({ error: "Няма такъв адрес." }, 404, cors);
       }
@@ -255,7 +256,7 @@ async function handleChat(request, env, cors) {
 
 // ---------------------------------------------------------------- Еднолинейна схема
 
-async function handleExtract(request, env, cors) {
+async function handleExtract(request, env, cors, ctx) {
   const body = await readJson(request, MAX_EXTRACT_BYTES);
   const images = Array.isArray(body.images) ? body.images : [];
   if (images.length === 0 || images.length > MAX_IMAGES) {
@@ -282,49 +283,137 @@ async function handleExtract(request, env, cors) {
       (notes ? `\nДопълнителни указания от потребителя: ${notes}` : ""),
   });
 
+  const generationConfig = {
+    responseMimeType: "application/json",
+    responseJsonSchema: DIAGRAM_SCHEMA,
+    // Разчитането е предимно преписване на надписи – дългото „мислене“ само удължава
+    // заявката. Нивото може да се смени с променливата DIAGRAM_THINKING_LEVEL.
+    thinkingConfig: { thinkingLevel: env.DIAGRAM_THINKING_LEVEL || "low" },
+  };
   const ask = () =>
-    callGemini(env, {
-      systemInstruction: { parts: [{ text: DIAGRAM_PROMPT }] },
-      contents: [{ role: "user", parts }],
-      generationConfig: {
-        responseMimeType: "application/json",
-        responseJsonSchema: DIAGRAM_SCHEMA,
+    callGemini(
+      env,
+      {
+        systemInstruction: { parts: [{ text: DIAGRAM_PROMPT }] },
+        contents: [{ role: "user", parts }],
+        generationConfig,
       },
-    });
-  let result;
-  try {
-    result = await ask();
-  } catch (err) {
-    // Ако избраният модел не приема ULTRA_HIGH за отделни части, опитваме веднъж с HIGH.
-    if (!(err instanceof HttpError) || err.status !== 502 || !/resolution/i.test(err.message)) throw err;
-    for (const p of parts) if (p.mediaResolution?.level === "MEDIA_RESOLUTION_ULTRA_HIGH") p.mediaResolution.level = "MEDIA_RESOLUTION_HIGH";
-    result = await ask();
-  }
-  const { parsed, usage } = result;
+      { stream: true },
+    );
+  const work = async () => {
+    try {
+      return await ask();
+    } catch (err) {
+      // Ако моделът не приема някоя от настройките (ULTRA_HIGH за отделни части или
+      // нивото на мислене), опитваме веднъж без нея.
+      if (!(err instanceof HttpError) || err.status !== 502 || !/resolution|thinking/i.test(err.message)) throw err;
+      if (/resolution/i.test(err.message)) {
+        for (const p of parts) if (p.mediaResolution?.level === "MEDIA_RESOLUTION_ULTRA_HIGH") p.mediaResolution.level = "MEDIA_RESOLUTION_HIGH";
+      }
+      if (/thinking/i.test(err.message)) delete generationConfig.thinkingConfig;
+      return await ask();
+    }
+  };
 
-  return json({ ...parsed, usage }, 200, cors);
+  // Разчитането на голям лист може да отнеме над 100 секунди, а Cloudflare прекъсва
+  // (грешка 524) заявка, по която дълго не идват данни. Затова отговорът към браузъра
+  // започва веднага и докато Gemini работи, се пращат интервали (валиден JSON ги
+  // пренебрегва). Накрая идва JSON с резултата или { error, status }.
+  const { readable, writable } = new TransformStream();
+  const writer = writable.getWriter();
+  const enc = new TextEncoder();
+  const write = (str) => writer.write(enc.encode(str)).catch(() => {});
+  const task = (async () => {
+    write(" ");
+    const timer = setInterval(() => write(" "), KEEPALIVE_MS);
+    let out;
+    try {
+      const { parsed, usage } = await work();
+      out = { ...parsed, usage };
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      if (status === 500) console.error(err);
+      out = { error: err.message || "Вътрешна грешка.", status };
+    } finally {
+      clearInterval(timer);
+    }
+    await write(JSON.stringify(out));
+    await writer.close().catch(() => {});
+  })();
+  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
+
+  return new Response(readable, {
+    status: 200,
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...cors },
+  });
 }
 
 // ---------------------------------------------------------------- Заявка към Gemini
 
-async function callGemini(env, payload) {
-  const model = env.GEMINI_MODEL || "gemini-3.8-flash";
-  const res = await fetch(`${GEMINI_BASE}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-    method: "POST",
-    headers: { "x-goog-api-key": env.GEMINI_API_KEY, "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
+// Временни грешки (претоварен модел) – повтаряме със същия модел след пауза.
+const TRANSIENT_STATUSES = [500, 503, 504];
+const RETRY_DELAYS_MS = [2000, 5000]; // паузи преди 2-ри и 3-ти опит с основния модел
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  if (!res.ok) {
-    const status = res.status === 429 ? 429 : 502;
-    const msg =
-      res.status === 429
-        ? "Достигнат е лимитът на заявки към Gemini. Опитайте отново след малко."
-        : `Грешка от Gemini (${res.status}): ${await errorText(res)}`;
-    throw new HttpError(status, msg);
+function modelList(env) {
+  const primary = env.GEMINI_MODEL || "gemini-3.8-flash";
+  const fallbacks = String(env.GEMINI_FALLBACK_MODELS ?? "gemini-3.6-flash,gemini-3.5-flash-lite")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return [...new Set([primary, ...fallbacks])];
+}
+
+// Изпраща заявката с повторни опити и резервни модели:
+// - 500/503/504: до 3 опита с основния модел (паузи 2 и 5 с), до 2 опита с всеки резервен;
+// - 429 (лимит на модела) или 404 (моделът го няма): веднага към следващия модел;
+// - друга грешка (напр. 400): спира веднага.
+async function fetchGemini(env, payload, { stream = false } = {}) {
+  const models = modelList(env);
+  const body = JSON.stringify(payload);
+  let last = null;
+  const tried = [];
+  for (const [mi, model] of models.entries()) {
+    const attempts = mi === 0 ? RETRY_DELAYS_MS.length + 1 : 2;
+    for (let a = 0; a < attempts; a++) {
+      if (a > 0) await sleep((RETRY_DELAYS_MS[a - 1] || 2000) + Math.floor(Math.random() * 500));
+      // При stream Gemini изпраща заглавките веднага и текста на части (SSE), така че
+      // Cloudflare не прекъсва чакането след 100 s без отговор (грешка 524).
+      const method = stream ? "streamGenerateContent?alt=sse" : "generateContent";
+      const res = await fetch(`${GEMINI_BASE}/v1beta/models/${encodeURIComponent(model)}:${method}`, {
+        method: "POST",
+        headers: { "x-goog-api-key": env.GEMINI_API_KEY, "Content-Type": "application/json" },
+        body,
+      });
+      if (res.ok) return { res, model };
+      last = { status: res.status, text: await errorText(res), model };
+      if (!tried.includes(model)) tried.push(model);
+      console.warn(`Gemini ${model} опит ${a + 1}: ${res.status} ${last.text}`);
+      if (TRANSIENT_STATUSES.includes(res.status)) continue;
+      if (res.status === 429 || res.status === 404) break;
+      throw new HttpError(502, `Грешка от Gemini (${res.status}): ${last.text}`);
+    }
   }
+  const names = tried.join(", ");
+  if (last && TRANSIENT_STATUSES.includes(last.status)) {
+    throw new HttpError(
+      503,
+      `Gemini е претоварен в момента (опитахме няколко пъти с ${names}). Това обикновено е временно – опитайте отново след 1–2 минути.`,
+    );
+  }
+  if (last && last.status === 429) {
+    throw new HttpError(
+      429,
+      `Достигнат е лимитът на заявки към Gemini (${names}). Изчакайте минута; ако е изчерпан дневният лимит на безплатния план – опитайте утре или включете billing.`,
+    );
+  }
+  throw new HttpError(502, `Грешка от Gemini (${last?.status}): ${last?.text || "няма отговор"}`);
+}
 
-  const data = await res.json();
+async function callGemini(env, payload, opts = {}) {
+  const { res, model } = await fetchGemini(env, payload, opts);
+
+  const data = opts.stream ? await readSse(res) : await res.json();
   const candidate = data.candidates?.[0];
   const text = (candidate?.content?.parts || [])
     .filter((p) => typeof p.text === "string" && !p.thought)
@@ -353,6 +442,55 @@ async function callGemini(env, payload) {
     outputTokens: (u.candidatesTokenCount || 0) + (u.thoughtsTokenCount || 0),
   };
   return { parsed, text, usage };
+}
+
+// Сглобява поточния (SSE) отговор на Gemini в същата форма като generateContent.
+async function readSse(res) {
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  const textParts = [];
+  let buf = "";
+  let finishReason;
+  let usageMetadata;
+  let promptFeedback;
+  const handle = (line) => {
+    if (!line.startsWith("data:")) return;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === "[DONE]") return;
+    let chunk;
+    try {
+      chunk = JSON.parse(payload);
+    } catch {
+      return;
+    }
+    if (chunk.error) {
+      const st = chunk.error.code || 502;
+      throw new HttpError(st === 429 || st === 503 ? st : 502, `Грешка от Gemini (${st}): ${chunk.error.message || "прекъснат отговор"}`);
+    }
+    const c = chunk.candidates?.[0];
+    for (const p of c?.content?.parts || []) {
+      if (typeof p.text === "string" && !p.thought) textParts.push(p.text);
+    }
+    if (c?.finishReason) finishReason = c.finishReason;
+    if (chunk.usageMetadata) usageMetadata = chunk.usageMetadata;
+    if (chunk.promptFeedback) promptFeedback = chunk.promptFeedback;
+  };
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (value) buf += dec.decode(value, { stream: true });
+    let nl;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      handle(buf.slice(0, nl).replace(/\r$/, ""));
+      buf = buf.slice(nl + 1);
+    }
+    if (done) break;
+  }
+  handle(buf.trim());
+  return {
+    candidates: [{ content: { parts: [{ text: textParts.join("") }] }, finishReason }],
+    usageMetadata,
+    promptFeedback,
+  };
 }
 
 function validateContents(contents) {

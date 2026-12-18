@@ -10,6 +10,10 @@ ALLOWED_ORIGIN = "https://zjelev.github.io"
 # Модел на Gemini. Може да се смени без промяна в кода.
 GEMINI_MODEL = "gemini-3.8-flash"
 
+# Резервни модели (през запетая), ако основният е претоварен (503) или е изчерпал лимита си (429).
+# Оставете празно "", за да не се ползват.
+GEMINI_FALLBACK_MODELS = "gemini-3.6-flash,gemini-3.5-flash-lite"
+
 # Тайните НЕ се пишат тук. Задават се с:
 #   npx wrangler secret put GEMINI_API_KEY
 #   npx wrangler secret put APP_PASSWORD

@@ -196,13 +196,18 @@
       setStatus(`Изпращам ${images.length - 1} плочки (${(size / 1024 / 1024).toFixed(1)} MB${skipped ? `, ${skipped} празни пропуснати` : ""}) към Gemini. Обикновено отнема 30–120 секунди…`, true);
       const t0 = Date.now();
       const res = await app().api("/api/extract", { body: { images: images.map(({ ink, ...x }) => x), notes: st.notes || "" } });
+      // Worker-ът отговаря веднага и праща резултата накрая, затова грешките на Gemini
+      // идват в самия отговор ({ error }), а не като HTTP статус.
+      if (res.error) throw new Error(res.error);
+      if (!Array.isArray(res.panels)) throw new Error("Отговорът от сървъра е непълен (връзката вероятно е прекъсната). Опитайте отново.");
       st.usage = res.usage;
       const { usage, ...data } = res;
       setExtraction(data);
       setStatus(`Готово за ${Math.round((Date.now() - t0) / 1000)} с.${usage ? ` Модел ${usage.model}, ${usage.promptTokens.toLocaleString("bg-BG")} входни и ${usage.outputTokens.toLocaleString("bg-BG")} изходни токена.` : ""} Прегледайте разчетените апарати и поправете, ако е нужно.`);
     } catch (err) {
       console.error(err);
-      setStatus("Грешка: " + err.message);
+      const busy = /претоварен|лимит|прекъсна/i.test(err.message);
+      setStatus("Грешка: " + err.message + (busy ? " Бутонът „Разчети с AI“ е готов за нов опит; плочките ще се подготвят отново." : ""));
     } finally {
       $("dgSend").disabled = false;
     }
