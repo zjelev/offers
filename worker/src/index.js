@@ -102,7 +102,15 @@ async function handleLogin(request, env, cors) {
   const body = await readJson(request, 10 * 1024);
   const password = typeof body.password === "string" ? body.password : "";
 
-  if (!(await safeEqual(password, env.APP_PASSWORD))) {
+  const ok = await safeEqual(password, env.APP_PASSWORD);
+  // Само време, резултат, IP и държава – никога паролата.
+  logEvent({
+    event: "login",
+    success: ok,
+    ip: request.headers.get("CF-Connecting-IP") || "",
+    country: request.cf?.country || "",
+  });
+  if (!ok) {
     // Малко забавяне срещу масово налучкване на паролата.
     await new Promise((r) => setTimeout(r, 1000));
     return json({ error: "Грешна парола." }, 401, cors);
@@ -231,6 +239,9 @@ async function handleUpload(request, env, cors) {
   }
   if (file.state === "FAILED") throw new HttpError(502, "Gemini не успя да обработи файла.");
 
+  // Качването във Files API не харчи токени; токените на файла се броят в /api/chat.
+  logEvent({ event: "upload", endpoint: "/api/upload", bytes: bytes.byteLength });
+
   return json({ fileUri: file.uri, mimeType: file.mimeType || mimeType }, 200, cors);
 }
 
@@ -240,7 +251,7 @@ async function handleChat(request, env, cors) {
   const body = await readJson(request, MAX_CHAT_BYTES);
   const contents = validateContents(body.contents);
 
-  const { parsed, text } = await callGemini(env, {
+  const { parsed, text } = await callGemini(env, "/api/chat", {
     systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
     contents,
     generationConfig: {
@@ -293,6 +304,7 @@ async function handleExtract(request, env, cors, ctx) {
   const ask = () =>
     callGemini(
       env,
+      "/api/extract",
       {
         systemInstruction: { parts: [{ text: DIAGRAM_PROMPT }] },
         contents: [{ role: "user", parts }],
@@ -410,8 +422,31 @@ async function fetchGemini(env, payload, { stream = false } = {}) {
   throw new HttpError(502, `Грешка от Gemini (${last?.status}): ${last?.text || "няма отговор"}`);
 }
 
-async function callGemini(env, payload, opts = {}) {
+// Записва в Workers Logs един ред на всяка заявка към Gemini: адрес, реално използван
+// модел (вкл. резервен) и броя токени. Съдържанието на документите не се записва.
+async function callGemini(env, endpoint, payload, opts = {}) {
+  const started = Date.now();
+  let model = "";
+  try {
+    const result = await callGeminiOnce(env, payload, opts, (m) => (model = m));
+    logEvent({ event: "gemini", endpoint, ok: true, durationMs: Date.now() - started, ...result.tokens });
+    return result;
+  } catch (err) {
+    logEvent({
+      event: "gemini",
+      endpoint,
+      ok: false,
+      model,
+      status: err instanceof HttpError ? err.status : 500,
+      durationMs: Date.now() - started,
+    });
+    throw err;
+  }
+}
+
+async function callGeminiOnce(env, payload, opts, onModel) {
   const { res, model } = await fetchGemini(env, payload, opts);
+  onModel(model);
 
   const data = opts.stream ? await readSse(res) : await res.json();
   const candidate = data.candidates?.[0];
@@ -435,13 +470,21 @@ async function callGemini(env, payload, opts = {}) {
     throw new HttpError(502, "Gemini върна неочакван формат. Опитайте отново.");
   }
 
+  // При поточен отговор usageMetadata е от последната част, т.е. общото за заявката.
   const u = data.usageMetadata || {};
+  const tokens = {
+    model,
+    promptTokenCount: u.promptTokenCount || 0,
+    candidatesTokenCount: u.candidatesTokenCount || 0,
+    thoughtsTokenCount: u.thoughtsTokenCount || 0,
+    totalTokenCount: u.totalTokenCount || 0,
+  };
   const usage = {
     model,
     promptTokens: u.promptTokenCount || 0,
     outputTokens: (u.candidatesTokenCount || 0) + (u.thoughtsTokenCount || 0),
   };
-  return { parsed, text, usage };
+  return { parsed, text, usage, tokens };
 }
 
 // Сглобява поточния (SSE) отговор на Gemini в същата форма като generateContent.
@@ -521,6 +564,11 @@ function validateContents(contents) {
 }
 
 // ---------------------------------------------------------------- Помощни
+
+// Един JSON ред в лога; Workers Logs разпознава полетата и по тях може да се филтрира.
+function logEvent(fields) {
+  console.log(JSON.stringify({ time: new Date().toISOString(), ...fields }));
+}
 
 class HttpError extends Error {
   constructor(status, message) {
