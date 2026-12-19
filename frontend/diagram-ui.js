@@ -453,10 +453,9 @@
   function toOffer() {
     const r = st.result;
     const b = catalog.BRANDS[st.brand];
-    const sections = r.panels.map((P) => ({
-      name: `Табло ${P.panel.id} – апаратура ${b.name}`,
-      items: kssLines(P, st.brand).map((l) => ({ description: (l.article ? l.article + " – " : "") + l.priceDesc, unit: l.unit, quantity: l.qty, unitPrice: l.unitPrice })),
-    }));
+    // Позициите идват само от количествената сметка по разчетените апарати (DiagramCore.offer).
+    const built = core.offer(r, st.brand, catalog);
+    const sections = built.sections.map((s) => ({ name: s.name, items: s.items.map(({ estimate, ...it }) => it) }));
     // труд по нормите от catalog.js
     const L = catalog.LABOUR;
     const labour = r.panels.map((P) => {
@@ -470,8 +469,9 @@
       summary: `Офертата е изготвена по еднолинейна схема ${r.drawing.number || ""} с апаратура ${b.name}. Количествата са изчислени автоматично от разчетената схема.`,
       sections,
       assumptions: [
-        "Количествата са по разчетената еднолинейна схема; цените са ориентировъчни от ценоразписа на фирмата.",
-        ...r.panels.flatMap((P) => P.checks.filter((c) => c.level === "warn").map((c) => `${P.panel.id}: ${c.text}`)),
+        "Количествата са преброени от разчетената еднолинейна схема (апарат по апарат); цените са ориентировъчни от ценоразписа на фирмата.",
+        ...built.substitutions,
+        ...r.panels.flatMap((P) => P.checks.filter((c) => c.level === "warn" && !/не е стандартен номинален ток/.test(c.text)).map((c) => `${P.panel.id}: ${c.text}`)),
       ],
       exclusions: ["Външни кабели и монтаж на обект", "Проектиране и съгласуване"],
     });

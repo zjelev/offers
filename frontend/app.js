@@ -299,7 +299,7 @@
   function addMessage(kind, text) {
     const div = document.createElement("div");
     div.className = `msg ${kind}`;
-    const who = { ai: "AI асистент", me: "Вие", err: "Грешка" }[kind];
+    const who = { ai: "AI асистент", me: "Вие", err: "Грешка", warn: "Проверка на позициите" }[kind];
     div.innerHTML = `<div class="who">${who}</div>`;
     const body = document.createElement("div");
     body.textContent = text;
@@ -336,13 +336,58 @@
 
   function handleReply(res) {
     const msg = addMessage("ai", res.message || "");
-    if (res.status === "questions" && Array.isArray(res.questions) && res.questions.length) {
+    if (res.status === "diagram") {
+      // Еднолинейна схема: количествата се смятат с код от разчетените апарати, не от AI в чата.
+      switchToDiagram();
+    } else if (res.status === "questions" && Array.isArray(res.questions) && res.questions.length) {
       renderQuestions(msg, res.questions);
     } else if (res.offer) {
       setOffer(res.offer);
+      const problems = lintOffer(state.offer);
+      if (problems.length) {
+        addMessage(
+          "warn",
+          "Позиции, които не могат да се поръчат в този вид – проверете ги преди изпращане:\n" + problems.map((p) => "• " + p).join("\n"),
+        );
+      }
       $("offerCard").hidden = false;
       $("offerCard").scrollIntoView({ behavior: "smooth", block: "start" });
     }
+  }
+
+  function switchToDiagram() {
+    const file = state.file;
+    const isPdf = file && (file.name.toLowerCase().endsWith(".pdf") || file.type === "application/pdf");
+    if (!isPdf) {
+      addMessage("warn", "Документът изглежда като еднолинейна схема, а режимът „Еднолинейна схема на табла“ приема само PDF. Качете схемата като PDF.");
+      return;
+    }
+    const radio = document.querySelector('input[name="mode"][value="diagram"]');
+    if (radio) {
+      radio.checked = true;
+      radio.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    toast("Това е еднолинейна схема – превключих на режим „Еднолинейна схема на табла“, където количествата се смятат от разчетените апарати.");
+    window.DiagramUI.start(file, $("notes").value.trim());
+  }
+
+  // Проверка на офертата от чата: позиции, които не са един конкретен артикул.
+  const MATERIAL_HINT = /прекъсвач|ДТЗ|дефектнотоков|контактор|шина|клем|маркировк|кабел|проводник|шкаф|табло|отводител|гребен|аксесоар/i;
+  const SERVICE_HINT = /монтаж|изпитван|транспорт|доставка до|пуско|труд|проектиран|протокол|подсъединяване|опроводяване/i;
+  function lintOffer(o) {
+    const out = [];
+    o.sections.forEach((s, si) =>
+      s.items.forEach((it, ii) => {
+        const no = `${si + 1}.${ii + 1}`;
+        const d = it.description;
+        if (/\b[BCDK]\s?\d+\s*\/\s*[BCDK]?\s?\d+\b/.test(d)) out.push(`${no}: алтернативни стойности („${d.match(/\b[BCDK]\s?\d+\s*\/\s*[BCDK]?\s?\d+\b/)[0]}“) – изберете една.`);
+        const range = d.match(/\b\d+(?:[.,]\d+)?\s*A?\s*[-–]\s*\d+(?:[.,]\d+)?\s*A\b/);
+        if (range && !/TMD\s*\d+-\d+/i.test(d)) out.push(`${no}: диапазон („${range[0]}“) вместо една стойност.`);
+        if (/^(к-т|компл)/i.test(it.unit.trim()) && MATERIAL_HINT.test(d) && !SERVICE_HINT.test(d)) out.push(`${no}: материали като „комплект“ – разпишете ги по артикули и количества.`);
+        if (/комплект/i.test(d) && MATERIAL_HINT.test(d) && !SERVICE_HINT.test(d) && !/^(к-т|компл)/i.test(it.unit.trim())) out.push(`${no}: „комплект“ материали в една позиция.`);
+      }),
+    );
+    return out;
   }
 
   function renderQuestions(container, questions) {
@@ -841,5 +886,5 @@
   } catch {}
 
   // За тестове/отстраняване на грешки
-  window.__offers = { state, setOffer, buildPdf, buildDocx, api };
+  window.__offers = { state, setOffer, buildPdf, buildDocx, api, lintOffer };
 })();

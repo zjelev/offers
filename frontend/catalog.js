@@ -79,6 +79,13 @@
     siemens: { price: 390, estimate: true, motor: 500 },
   };
 
+  // Мощностни прекъсвачи с потвърден каталожен номер. Изключвателната способност е за 380/415 V AC.
+  const MCCB_ARTICLES = {
+    abb: {
+      "3P|80": { article: "1SDA066806R1", description: "Мощностен прекъсвач ABB Tmax XT1B 160 TMD 80-800 3P F F, Icu 18 kA при 415 V" },
+    },
+  };
+
   // Неутрални по марка позиции (шкафове, клеми, проводници…), еднакви за всички варианти.
   const TERM = { 2.5: 0.9, 4: 1.1, 6: 1.6, 10: 2.4, 16: 3.6, 35: 7.5, 50: 11, 70: 15, 95: 19 };
   const WIRE = { 1.5: 0.25, 2.5: 0.4, 4: 0.65, 6: 0.95, 10: 1.6, 16: 2.5, 25: 3.9, 35: 5.4, 50: 7.6, 70: 10.5, 120: 18 };
@@ -137,6 +144,8 @@
         }
         if (d.kind === "mccb") {
           const e = MCCB_160[brand];
+          const known = (MCCB_ARTICLES[brand] || {})[`${d.poles}|${d.ratedA}`];
+          if (known) return { article: known.article, description: known.description, price: e.price, estimate: true };
           return { article: "", description: `Мощностен прекъсвач ${b.series.mccb}, ${d.poles}, термомагнитна защита ${d.ratedA} A`, price: e.price, estimate: true };
         }
         return { article: "", description: line.description, price: 0, estimate: true, note: "няма цена в каталога" };
