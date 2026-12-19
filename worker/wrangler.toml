@@ -18,3 +18,8 @@ GEMINI_FALLBACK_MODELS = "gemini-3.6-flash,gemini-3.5-flash-lite"
 #   npx wrangler secret put GEMINI_API_KEY
 #   npx wrangler secret put APP_PASSWORD
 #   npx wrangler secret put TOKEN_SECRET   (по желание)
+
+# Workers Logs: console.log редовете (входове и токени към Gemini) се пазят
+# в таблото на Cloudflare → Workers & Pages → offers-worker → Logs.
+[observability]
+enabled = true
