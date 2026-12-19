@@ -299,7 +299,9 @@ async function handleExtract(request, env, cors, ctx) {
     responseJsonSchema: DIAGRAM_SCHEMA,
     // Разчитането е предимно преписване на надписи – дългото „мислене“ само удължава
     // заявката. Нивото може да се смени с променливата DIAGRAM_THINKING_LEVEL.
-    thinkingConfig: { thinkingLevel: env.DIAGRAM_THINKING_LEVEL || "low" },
+    // includeThoughts: Gemini може да праща кратки обобщения на „мисленето“ още докато
+    // мисли, така че първите данни (и заглавките) да идват по-рано. Текстът им не се ползва.
+    thinkingConfig: { thinkingLevel: env.DIAGRAM_THINKING_LEVEL || "low", includeThoughts: true },
   };
   const ask = () =>
     callGemini(
@@ -314,7 +316,7 @@ async function handleExtract(request, env, cors, ctx) {
     );
   const work = async () => {
     try {
-      return await ask();
+      return await askFast();
     } catch (err) {
       // Ако моделът не приема някоя от настройките (ULTRA_HIGH за отделни части или
       // нивото на мислене), опитваме веднъж без нея.
@@ -323,6 +325,20 @@ async function handleExtract(request, env, cors, ctx) {
         for (const p of parts) if (p.mediaResolution?.level === "MEDIA_RESOLUTION_ULTRA_HIGH") p.mediaResolution.level = "MEDIA_RESOLUTION_HIGH";
       }
       if (/thinking/i.test(err.message)) delete generationConfig.thinkingConfig;
+      return await askFast();
+    }
+  };
+  // Грешка 524 тук идва от самата заявка Worker → Gemini: Cloudflare чака заглавките на
+  // отговора най-много ~100 s, а Gemini ги праща чак с първите данни, т.е. след като е
+  // „помислил“. Тогава опитваме още веднъж с минимално мислене, което започва веднага.
+  const askFast = async () => {
+    try {
+      return await ask();
+    } catch (err) {
+      const level = generationConfig.thinkingConfig?.thinkingLevel;
+      if (!err.slow || !level || level === "minimal") throw err;
+      console.warn(`Gemini не отговори за 100 s (thinkingLevel ${level}); нов опит с minimal.`);
+      generationConfig.thinkingConfig.thinkingLevel = "minimal";
       return await ask();
     }
   };
@@ -401,6 +417,16 @@ async function fetchGemini(env, payload, { stream = false } = {}) {
       last = { status: res.status, text: await errorText(res), model };
       if (!tried.includes(model)) tried.push(model);
       console.warn(`Gemini ${model} опит ${a + 1}: ${res.status} ${last.text}`);
+      if (res.status === 524) {
+        // Cloudflare е спрял чакането на Gemini след ~100 s без отговор. Повторение със
+        // същите настройки би чакало още толкова, затова решава извикващият.
+        const err = new HttpError(
+          504,
+          "Gemini не започна да отговаря за 100 секунди (грешка 524 – Cloudflare прекъсва толкова дълго чакане). Опитайте отново; ако се повтаря, задайте DIAGRAM_THINKING_LEVEL = \"minimal\" или разчетете по-малък лист.",
+        );
+        err.slow = true;
+        throw err;
+      }
       if (TRANSIENT_STATUSES.includes(res.status)) continue;
       if (res.status === 429 || res.status === 404) break;
       throw new HttpError(502, `Грешка от Gemini (${res.status}): ${last.text}`);
