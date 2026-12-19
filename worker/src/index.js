@@ -9,9 +9,11 @@
 //   POST /api/chat    { contents: [...] }          -> { status, message, questions?, offer? }
 //   POST /api/extract { images: [...], notes? }    -> { panels, issues, drawing, usage }
 //                     (еднолинейна схема, нарязана на плочки в браузъра)
+//                     С part: { index, count, x0, x1 } заявката разчита само една вертикална
+//                     ивица от листа; браузърът праща ивиците паралелно и слива резултата.
 
 import { SYSTEM_PROMPT, RESPONSE_SCHEMA } from "./prompt.js";
-import { DIAGRAM_PROMPT, DIAGRAM_SCHEMA } from "./prompt-diagram.js";
+import { DIAGRAM_PROMPT, DIAGRAM_SCHEMA, DIAGRAM_PART_SCHEMA, diagramPartText } from "./prompt-diagram.js";
 
 const GEMINI_BASE = "https://generativelanguage.googleapis.com";
 const TOKEN_TTL_SECONDS = 12 * 60 * 60; // 12 часа
@@ -37,7 +39,8 @@ export default {
     try {
       const url = new URL(request.url);
       if (request.method === "GET" && url.pathname === "/") {
-        return json({ ok: true, service: "offers-worker" }, 200, cors);
+        // features казва на браузъра какво поддържа тази версия (напр. разчитане на части).
+        return json({ ok: true, service: "offers-worker", features: ["extract-parts"] }, 200, cors);
       }
       if (request.method !== "POST") {
         return json({ error: "Методът не е позволен." }, 405, cors);
@@ -288,15 +291,16 @@ async function handleExtract(request, env, cors, ctx) {
     });
   });
   const notes = typeof body.notes === "string" ? body.notes.trim().slice(0, 2000) : "";
+  const part = readPart(body.part);
   parts.push({
     text:
-      "Извлечи всички табла и апарати от листа по зададената схема." +
+      (part ? diagramPartText(part) : "Извлечи всички табла и апарати от листа по зададената схема.") +
       (notes ? `\nДопълнителни указания от потребителя: ${notes}` : ""),
   });
 
   const generationConfig = {
     responseMimeType: "application/json",
-    responseJsonSchema: DIAGRAM_SCHEMA,
+    responseJsonSchema: part ? DIAGRAM_PART_SCHEMA : DIAGRAM_SCHEMA,
     // Разчитането е предимно преписване на надписи – дългото „мислене“ само удължава
     // заявката. Нивото може да се смени с променливата DIAGRAM_THINKING_LEVEL.
     // includeThoughts: Gemini може да праща кратки обобщения на „мисленето“ още докато
@@ -312,7 +316,7 @@ async function handleExtract(request, env, cors, ctx) {
         contents: [{ role: "user", parts }],
         generationConfig,
       },
-      { stream: true },
+      { stream: true, log: part ? { part: `${part.index + 1}/${part.count}` } : {} },
     );
   const work = async () => {
     try {
@@ -357,7 +361,7 @@ async function handleExtract(request, env, cors, ctx) {
     let out;
     try {
       const { parsed, usage } = await work();
-      out = { ...parsed, usage };
+      out = { ...parsed, usage, ...(part ? { part: { index: part.index } } : {}) };
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 500;
       if (status === 500) console.error(err);
@@ -374,6 +378,22 @@ async function handleExtract(request, env, cors, ctx) {
     status: 200,
     headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...cors },
   });
+}
+
+// Описанието на ивицата, ако браузърът е разделил листа на части (x0/x1 в % от ширината).
+function readPart(p) {
+  if (p == null) return null;
+  const index = Number(p.index);
+  const count = Number(p.count);
+  const x0 = Number(p.x0);
+  const x1 = Number(p.x1);
+  if (
+    !Number.isInteger(index) || !Number.isInteger(count) || count < 1 || count > 12 || index < 0 || index >= count ||
+    !Number.isFinite(x0) || !Number.isFinite(x1) || x0 < 0 || x1 > 100 || x0 >= x1
+  ) {
+    throw new HttpError(400, "Невалидно описание на частта от листа.");
+  }
+  return { index, count, x0: Math.round(x0), x1: Math.round(x1) };
 }
 
 // ---------------------------------------------------------------- Заявка към Gemini
@@ -455,12 +475,13 @@ async function callGemini(env, endpoint, payload, opts = {}) {
   let model = "";
   try {
     const result = await callGeminiOnce(env, payload, opts, (m) => (model = m));
-    logEvent({ event: "gemini", endpoint, ok: true, durationMs: Date.now() - started, ...result.tokens });
+    logEvent({ event: "gemini", endpoint, ...opts.log, ok: true, durationMs: Date.now() - started, ...result.tokens });
     return result;
   } catch (err) {
     logEvent({
       event: "gemini",
       endpoint,
+      ...opts.log,
       ok: false,
       model,
       status: err instanceof HttpError ? err.status : 500,

@@ -1025,6 +1025,253 @@
     return pages;
   }
 
+
+  // ------------------------------------------------------------ Сливане на части
+
+  // Големият лист се разчита на няколко вертикални ивици паралелно. parts е масив
+  // { x0, x1, data } отляво надясно: x0/x1 – покритието на ивицата в % от ширината на листа,
+  // data – отговорът на AI за нея (апаратите имат x, y в % от листа).
+  // Резултатът е в същия формат като разчитане с една заявка.
+  const LOOKALIKE = { А: "A", В: "B", Е: "E", К: "K", М: "M", Н: "H", О: "O", Р: "P", С: "C", Т: "T", У: "Y", Х: "X", І: "I" };
+  function panelKey(id) {
+    return String(id || "").toUpperCase().replace(/[АВЕКМНОРСТУХІ]/g, (c) => LOOKALIKE[c]).replace(/[\s._–—-]+/g, "");
+  }
+  const median = (a) => {
+    const v = a.filter((x) => Number.isFinite(x)).sort((x, y) => x - y);
+    return v.length ? v[Math.floor(v.length / 2)] : NaN;
+  };
+  const clean = (s) => String(s ?? "").trim();
+  const sameDevice = (a, b) => {
+    if (a.kind !== b.kind) return false;
+    const ca = clean(a.circuit?.id).toUpperCase();
+    const cb = clean(b.circuit?.id).toUpperCase();
+    if (ca || cb) return ca === cb;
+    return (Number(a.ratedA) || 0) === (Number(b.ratedA) || 0) && (a.poles || "") === (b.poles || "");
+  };
+
+  function mergeParts(parts, opts = {}) {
+    const zone = opts.zone ?? 2.5; // % – най-голяма разлика в x на един и същ апарат от две ивици
+    const slack = opts.slack ?? 1.5; // % – допуск за x извън застъпването
+    const near = opts.near ?? 6; // % – докъде се търси ДТЗ за апарат с parent "^rcd"
+    const list = parts.filter((p) => p && p.data);
+    const drawing = {};
+    const issues = [];
+    const panels = []; // { key, y, raw: {…}, items: [{ d, part, idx, x }] }
+
+    // граници между съседните ивици – по средата на застъпването
+    const bounds = list.map((p, i) => [
+      i === 0 ? -Infinity : (list[i - 1].x1 + p.x0) / 2,
+      i === list.length - 1 ? Infinity : (p.x1 + list[i + 1].x0) / 2,
+    ]);
+
+    list.forEach((part, pi) => {
+      const data = part.data;
+      for (const [k, v] of Object.entries(data.drawing || {})) {
+        if (k === "notes") {
+          for (const n of Array.isArray(v) ? v : []) if (clean(n) && !(drawing.notes || []).includes(clean(n))) (drawing.notes ||= []).push(clean(n));
+        } else if (clean(v) && !clean(drawing[k])) drawing[k] = clean(v);
+      }
+      for (const t of data.issues || []) if (clean(t) && !issues.includes(clean(t))) issues.push(clean(t));
+
+      for (const rp of data.panels || []) {
+        const devs = Array.isArray(rp.devices) ? rp.devices : [];
+        const y = median(devs.map((d) => Number(d.y)));
+        const key = panelKey(rp.id);
+        // същото табло: по означение, а ако то не се чете (празно / "?") – по височината на листа
+        let P = key && key !== "?" ? panels.find((q) => q.key === key) : null;
+        if (!P && Number.isFinite(y)) {
+          const cand = panels
+            .filter((q) => Number.isFinite(q.y) && Math.abs(q.y - y) < 12 && (!key || key === "?" || !q.parts.has(pi)))
+            .sort((a, b) => Math.abs(a.y - y) - Math.abs(b.y - y))[0];
+          if (cand && (!key || key === "?" || cand.key === "?" || !cand.key)) P = cand;
+        }
+        if (!P) {
+          P = { key: key || "?", y, raw: {}, items: [], parts: new Set(), fieldTotals: [] };
+          panels.push(P);
+        }
+        if ((!P.key || P.key === "?") && key && key !== "?") P.key = key;
+        P.parts.add(pi);
+        if (!Number.isFinite(P.y)) P.y = y;
+        for (const k of ["id", "name", "mounting", "incomingCable", "incomingSource"]) {
+          const v = clean(rp[k]);
+          if (v && v !== "?" && !clean(P.raw[k])) P.raw[k] = v;
+        }
+        const hasTotals = (t) => t && Object.entries(t).some(([k, v]) => k !== "label" && Number(v));
+        if (!hasTotals(P.raw.totals) && hasTotals(rp.totals)) P.raw.totals = rp.totals;
+        for (const ft of rp.fieldTotals || []) {
+          const lk = clean(ft?.label).toLowerCase();
+          if (!P.fieldTotals.some((x) => clean(x.label).toLowerCase() === lk)) P.fieldTotals.push(ft);
+        }
+        devs.forEach((d, idx) => {
+          const x = Number(d.x);
+          P.items.push({ d, part: pi, idx, x: Number.isFinite(x) ? x : NaN, key: `${pi}:${clean(d.ref)}` });
+        });
+      }
+    });
+
+    let duplicates = 0;
+    const out = panels.map((P, n) => {
+      // 1) Повторения: апарат от застъпването на две съседни ивици. Остава този от ивицата,
+      //    в чиято половина на застъпването е.
+      const alias = new Map(); // ключ на премахнатия → ключ на оставения
+      for (let pi = 0; pi + 1 < list.length; pi++) {
+        const b = bounds[pi][1];
+        // повторение може да е само апарат в застъпването, т.е. видим и в двете ивици
+        const left = P.items.filter((it) => it.part === pi && !alias.has(it.key) && Number.isFinite(it.x) && it.x >= list[pi + 1].x0 - slack);
+        const right = P.items.filter((it) => it.part === pi + 1 && !alias.has(it.key) && Number.isFinite(it.x) && it.x <= list[pi].x1 + slack);
+        const pairs = [];
+        // изводи под апарата (в същата ивица) – две ДТЗ с еднакви данни са различни, ако
+        // под тях са различни изводи
+        const under = (it) => new Set(P.items.filter((o) => o.part === it.part && clean(o.d.parent) === clean(it.d.ref) && clean(o.d.circuit?.id)).map((o) => clean(o.d.circuit.id).toUpperCase()));
+        const disjoint = (a, b) => a.size && b.size && ![...a].some((x) => b.has(x));
+        for (const l of left) for (const r of right) if (sameDevice(l.d, r.d) && !disjoint(under(l), under(r))) pairs.push([Math.abs(l.x - r.x), l, r]);
+        pairs.sort((a, c) => a[0] - c[0]);
+        const used = new Set();
+        for (const [dx, l, r] of pairs) {
+          if (dx > zone || used.has(l.key) || used.has(r.key)) continue;
+          used.add(l.key);
+          used.add(r.key);
+          const keepLeft = (l.x + r.x) / 2 < b;
+          const [keep, drop] = keepLeft ? [l, r] : [r, l];
+          alias.set(drop.key, keep.key);
+          // ако родителят се вижда само в другата ивица, ползваме нейния отговор
+          const dp = clean(drop.d.parent);
+          if (clean(keep.d.parent).startsWith("^") && dp && !dp.startsWith("^")) keep.alt = `${drop.part}:${dp}`;
+          if (!clean(keep.d.parent) && dp) keep.alt = null;
+          // попълваме празните полета на оставения от повторението
+          for (const k of ["model", "curve", "extra", "field", "busLabel", "rcdType"]) if (!clean(keep.d[k]) && clean(drop.d[k])) keep.d = { ...keep.d, [k]: drop.d[k] };
+          duplicates++;
+        }
+      }
+      const kept = P.items.filter((it) => !alias.has(it.key));
+      kept.sort((a, c) => a.part - c.part || a.idx - c.idx);
+      const newRef = new Map(kept.map((it, i) => [it.key, `D${i + 1}`]));
+      const resolve = (key) => {
+        for (let k = key, i = 0; i < 5; i++) {
+          if (newRef.has(k)) return newRef.get(k);
+          if (!alias.has(k)) return "";
+          k = alias.get(k);
+        }
+        return "";
+      };
+
+      // 2) parent: местен ref → нов ref; ако родителят е в друга ивица ("^…") – по позицията.
+      const devices = kept.map((it) => ({ ...it.d, ref: newRef.get(it.key) }));
+      const pending = [];
+      kept.forEach((it, i) => {
+        const p = clean(it.d.parent);
+        const d = devices[i];
+        const alt = it.alt ? resolve(it.alt) : "";
+        if (!p) d.parent = "";
+        else if (p.startsWith("^") && alt && alt !== d.ref) d.parent = alt;
+        else if (!p.startsWith("^")) {
+          const r = resolve(`${it.part}:${p}`);
+          if (r && r !== d.ref) d.parent = r;
+          else {
+            // родителят е бил повторение без двойник или липсва – търсим по вида му
+            const src = P.items.find((x) => x.key === `${it.part}:${p}`);
+            pending.push([i, src ? src.d.kind : ""]);
+          }
+        } else pending.push([i, p.slice(1).toLowerCase()]);
+      });
+      // Обхват по x на всеки апарат заедно с вече свързаните под него – апарат от съседна
+      // ивица се закача към този, чийто обхват е най-близо (ДТЗ над групата си, главния
+      // прекъсвач на полето над цялото поле).
+      const X = (j) => (Number.isFinite(kept[j].x) ? kept[j].x : (Math.max(bounds[kept[j].part][0], 0) + Math.min(bounds[kept[j].part][1], 100)) / 2);
+      const idxOf = new Map(devices.map((d, j) => [d.ref, j]));
+      const range = devices.map((d, j) => [X(j), X(j)]);
+      const grow = (j, x) => {
+        for (let k = j, n = 0; k != null && n < 20; n++) {
+          range[k][0] = Math.min(range[k][0], x);
+          range[k][1] = Math.max(range[k][1], x);
+          k = idxOf.get(devices[k].parent);
+        }
+      };
+      devices.forEach((d, j) => {
+        if (d.parent && !d.parent.startsWith("^") && idxOf.has(d.parent)) grow(idxOf.get(d.parent), X(j));
+      });
+      const gap = (j, x) => (x < range[j][0] ? range[j][0] - x : x > range[j][1] ? x - range[j][1] : 0);
+      const isPending = new Set(pending.map(([i]) => i));
+      pending.sort((p1, p2) => X(p1[0]) - X(p2[0]));
+      for (const [i, want] of pending) {
+        const d = devices[i];
+        const x = X(i);
+        let best = -1;
+        let bestScore = null;
+        const consider = (j, score) => {
+          const k = bestScore ? score.findIndex((v, n) => v !== bestScore[n]) : -1;
+          if (!bestScore || (k >= 0 && score[k] < bestScore[k])) {
+            best = j;
+            bestScore = score;
+          }
+        };
+        if (want === "rcd") {
+          devices.forEach((c, j) => {
+            if (j !== i && c.kind === "rcd" && gap(j, x) <= near) consider(j, [gap(j, x)]);
+          });
+        }
+        if (best < 0) {
+          devices.forEach((c, j) => {
+            if (j === i || clean(c.parent) || isPending.has(j) || c.kind === "spd") return;
+            // същото поле > неизвестно поле > друго поле; после видът от "^mccb"; после дали
+            // под него вече има апарат от същия вид (главен прекъсвач на поле, а не напр.
+            // самостоятелен прекъсвач само за катодния отводител); накрая разстоянието.
+            const field = !clean(c.field) || !clean(d.field) ? 1 : sameField(c.field, d.field) ? 0 : 2;
+            const kindMiss = want && want !== "rcd" && c.kind !== want ? 1 : 0;
+            const sibling = devices.some((o, k) => k !== i && o.parent === c.ref && o.kind === d.kind) ? 0 : 1;
+            consider(j, [field, kindMiss, sibling, gap(j, x)]);
+          });
+        }
+        d.parent = best >= 0 ? devices[best].ref : "";
+        if (best >= 0) grow(best, x);
+      }
+
+      // 3) Ред: всеки апарат след своя родител, братята отляво надясно (както при една заявка).
+      // братята – по ивица, а в ивицата по реда на AI (по-надежден от x за съседни апарати)
+      const pos = new Map(devices.map((d, i) => [d.ref, kept[i].part * 1e4 + kept[i].idx]));
+      const byRef = new Map(devices.map((d) => [d.ref, d]));
+      const kids = new Map();
+      for (const d of devices) {
+        const p = byRef.has(d.parent) && d.parent !== d.ref ? d.parent : "";
+        if (!kids.has(p)) kids.set(p, []);
+        kids.get(p).push(d);
+      }
+      const order = (a, b) => pos.get(a.ref) - pos.get(b.ref);
+      const ordered = [];
+      const seen = new Set();
+      const walk = (ref) => {
+        for (const d of (kids.get(ref) || []).sort(order)) {
+          if (seen.has(d.ref)) continue;
+          seen.add(d.ref);
+          ordered.push(d);
+          walk(d.ref);
+        }
+      };
+      walk("");
+      for (const d of devices) if (!seen.has(d.ref)) ordered.push(d); // цикъл – не би трябвало
+      const renum = new Map(ordered.map((d, i) => [d.ref, `D${i + 1}`]));
+      devices.length = 0;
+      for (const d of ordered) {
+        devices.push({ ...d, ref: renum.get(d.ref), parent: renum.get(d.parent) || "" });
+      }
+      for (const d of devices) {
+        delete d.x;
+        delete d.y;
+      }
+      return {
+        id: P.raw.id || `Табло ${n + 1}`,
+        name: P.raw.name || "",
+        mounting: P.raw.mounting || "",
+        incomingCable: P.raw.incomingCable || "",
+        incomingSource: P.raw.incomingSource || "",
+        totals: P.raw.totals || null,
+        fieldTotals: P.fieldTotals,
+        devices,
+      };
+    });
+    return { drawing, panels: out.filter((p) => p.devices.length), issues, merge: { parts: list.length, duplicates } };
+  }
+
   // ------------------------------------------------------------ Всичко наведнъж
 
   function analyze(extraction, catalog) {
@@ -1046,7 +1293,7 @@
   }
 
   return {
-    normalize, checks, layout, terminals, wires, labels, bom, kss, offer, deviceCounts, compactIds, analyze,
+    normalize, mergeParts, panelKey, checks, layout, terminals, wires, labels, bom, kss, offer, deviceCounts, compactIds, analyze,
     svgLayout, svgWiring, describe, parseCable, stdCurrent, wireFor, terminalFor, polesOf, moduleWidth,
     COLORS, COLOR_HEX, STD_CURRENTS,
   };

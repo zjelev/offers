@@ -13,6 +13,12 @@
   const TARGET_DPI = 200; // при 200 dpi дребните надписи на апаратите са ~15 px високи
   const MAX_TILES = 36;
   const MAX_PAYLOAD = 16 * 1024 * 1024;
+  // Големият лист се разчита на няколко паралелни заявки – вертикални ивици от колони плочки.
+  // Времето на една заявка зависи главно от броя изходни токени (~190/с), а Cloudflare чака
+  // Gemini най-много ~100 s, затова всяка ивица трябва да е достатъчно малка. Безплатният план
+  // на Gemini има лимит заявки в минута – не пращаме повече от MAX_PARTS наведнъж.
+  const MAX_PARTS = 4;
+  const MIN_TILES_PER_PART = 2;
 
   const st = {
     pdf: null,
@@ -25,6 +31,7 @@
     tab: "checks",
     brand: "schneider",
     usage: null,
+    parts: null, // кеш на готовите части при повторен опит: { sig, results: [] }
   };
 
   let pdfjs = null;
@@ -164,6 +171,7 @@
       images.push({
         ...img,
         label: `Плочка ред ${t.r + 1}, колона ${t.c + 1} (x ${pct(t.x, plan.W)}–${pct(t.x + t.w, plan.W)}%, y ${pct(t.y, plan.H)}–${pct(t.y + t.h, plan.H)}% от листа):`,
+        tile: { c: t.c, x0: (t.x / plan.W) * 100, x1: ((t.x + t.w) / plan.W) * 100 },
       });
     }
     const size = images.reduce((a, x) => a + x.data.length, 0);
@@ -188,26 +196,153 @@
     return { mimeType: mime, data: url.slice(url.indexOf(",") + 1), ink };
   }
 
+  // Разделя плочките на до MAX_PARTS вертикални ивици (поредни колони) с приблизително
+  // равен брой непразни плочки. Всяка ивица получава и прегледа на целия лист.
+  function splitParts(images) {
+    const overview = images.find((x) => x.overview);
+    const tiles = images.filter((x) => !x.overview);
+    const cols = [...new Set(tiles.map((t) => t.tile.c))].sort((a, b) => a - b);
+    const count = Math.min(MAX_PARTS, cols.length, Math.floor(tiles.length / MIN_TILES_PER_PART));
+    if (count < 2) return [{ x0: 0, x1: 100, images }];
+    const groups = [];
+    let cur = [];
+    let done = 0;
+    cols.forEach((c, i) => {
+      const n = tiles.filter((t) => t.tile.c === c).length;
+      cur.push(c);
+      done += n;
+      const left = cols.length - i - 1;
+      const need = count - groups.length - 1; // колко ивици още трябват след тази
+      if (need > 0 && (done >= (tiles.length * (groups.length + 1)) / count || left === need)) {
+        groups.push(cur);
+        cur = [];
+      }
+    });
+    if (cur.length) groups.push(cur);
+    return groups.map((g) => {
+      const ts = tiles.filter((t) => g.includes(t.tile.c));
+      return {
+        x0: Math.min(...ts.map((t) => t.tile.x0)),
+        x1: Math.max(...ts.map((t) => t.tile.x1)),
+        images: [overview, ...ts].filter(Boolean),
+      };
+    });
+  }
+
+  // Новият Worker обявява "extract-parts" на GET /. По-стар Worker (преди `npx wrangler deploy`)
+  // не разбира частите – тогава листът се праща както преди, с една заявка.
+  async function workerSupportsParts() {
+    const url = String(window.APP_CONFIG?.WORKER_URL || "").replace(/\/$/, "");
+    if (!url || url.startsWith("__")) return false;
+    try {
+      const r = await fetch(url + "/", { method: "GET" });
+      const j = await r.json();
+      return Array.isArray(j.features) && j.features.includes("extract-parts");
+    } catch {
+      return false;
+    }
+  }
+
+  const strip = (images) => images.map(({ ink, tile, ...x }) => x);
+
+  async function askPart(part, i, count) {
+    const body = { images: strip(part.images), notes: st.notes || "" };
+    if (count > 1) body.part = { index: i, count, x0: Math.max(0, Math.floor(part.x0)), x1: Math.min(100, Math.ceil(part.x1)) };
+    const res = await app().api("/api/extract", { body });
+    // Worker-ът отговаря веднага и праща резултата накрая, затова грешките на Gemini
+    // идват в самия отговор ({ error }), а не като HTTP статус.
+    if (res.error) throw new Error(res.error);
+    if (!Array.isArray(res.panels)) throw new Error("Отговорът от сървъра е непълен (връзката вероятно е прекъсната). Опитайте отново.");
+    return res;
+  }
+
   async function extract() {
     if (!st.pdf) return;
     $("dgSend").disabled = true;
     try {
       const { images, skipped, size } = await renderTiles();
-      setStatus(`Изпращам ${images.length - 1} плочки (${(size / 1024 / 1024).toFixed(1)} MB${skipped ? `, ${skipped} празни пропуснати` : ""}) към Gemini. Обикновено отнема 30–120 секунди…`, true);
+      const canSplit = await workerSupportsParts();
+      const parts = canSplit ? splitParts(images) : [{ x0: 0, x1: 100, images }];
+      const count = parts.length;
+      // При нов опит за същия лист пращаме само частите, които не са минали.
+      const sig = [st.file?.name, st.file?.size, st.pageNo, st.rotation, st.notes || "", ...parts.map((p) => `${p.x0.toFixed(1)}-${p.x1.toFixed(1)}:${p.images.length}`)].join("|");
+      if (!st.parts || st.parts.sig !== sig) st.parts = { sig, results: [] };
+      const results = st.parts.results;
+      const todo = parts.map((p, i) => i).filter((i) => !results[i]);
+      const cached = count - todo.length;
+      const info = `${images.length - 1} плочки (${(size / 1024 / 1024).toFixed(1)} MB${skipped ? `, ${skipped} празни пропуснати` : ""})`;
       const t0 = Date.now();
-      const res = await app().api("/api/extract", { body: { images: images.map(({ ink, ...x }) => x), notes: st.notes || "" } });
-      // Worker-ът отговаря веднага и праща резултата накрая, затова грешките на Gemini
-      // идват в самия отговор ({ error }), а не като HTTP статус.
-      if (res.error) throw new Error(res.error);
-      if (!Array.isArray(res.panels)) throw new Error("Отговорът от сървъра е непълен (връзката вероятно е прекъсната). Опитайте отново.");
-      st.usage = res.usage;
-      const { usage, ...data } = res;
+      let ready = cached;
+      const progress = () =>
+        setStatus(
+          count > 1
+            ? `Изпращам ${info} към Gemini като ${count} паралелни заявки (ивици на листа). Готови ${ready} от ${count}${cached ? ` (${cached} от предишния опит)` : ""}… Обикновено отнема 30–60 секунди.`
+            : `Изпращам ${info} към Gemini. Обикновено отнема 30–120 секунди…`,
+          true,
+        );
+      progress();
+      const timer = setInterval(progress, 5000);
+      const errors = [];
+      try {
+        await Promise.all(
+          todo.map(async (i) => {
+            try {
+              results[i] = await askPart(parts[i], i, count);
+            } catch (err) {
+              // един бърз повторен опит само за тази част (напр. временно претоварване)
+              if (/401|сесията/i.test(err.message)) throw err;
+              try {
+                results[i] = await askPart(parts[i], i, count);
+              } catch (err2) {
+                errors.push(err2);
+                return;
+              }
+            }
+            ready++;
+            progress();
+          }),
+        );
+      } finally {
+        clearInterval(timer);
+      }
+      if (errors.length) {
+        const e = errors[0];
+        e.partial = count > 1 ? ` Готови са ${count - errors.length} от ${count} части – при нов опит ще се изпратят само останалите ${errors.length}.` : "";
+        throw e;
+      }
+
+      let data;
+      if (count > 1) {
+        data = core.mergeParts(parts.map((p, i) => ({ x0: p.x0, x1: p.x1, data: results[i] })));
+      } else {
+        const { usage, part, ...d } = results[0];
+        data = d;
+      }
+      const usage = results.reduce(
+        (a, r) => {
+          const u = r.usage || {};
+          if (u.model && !a.models.includes(u.model)) a.models.push(u.model);
+          a.promptTokens += u.promptTokens || 0;
+          a.outputTokens += u.outputTokens || 0;
+          return a;
+        },
+        { models: [], promptTokens: 0, outputTokens: 0 },
+      );
+      usage.model = usage.models.join(", ");
+      st.usage = usage;
+      st.parts = null;
+      const merged = data.merge;
+      delete data.merge;
       setExtraction(data);
-      setStatus(`Готово за ${Math.round((Date.now() - t0) / 1000)} с.${usage ? ` Модел ${usage.model}, ${usage.promptTokens.toLocaleString("bg-BG")} входни и ${usage.outputTokens.toLocaleString("bg-BG")} изходни токена.` : ""} Прегледайте разчетените апарати и поправете, ако е нужно.`);
+      setStatus(
+        `Готово за ${Math.round((Date.now() - t0) / 1000)} с${count > 1 ? ` (${count} паралелни заявки${merged?.duplicates ? `, ${merged.duplicates} повторени апарата от застъпванията са обединени` : ""})` : ""}.` +
+          ` Модел ${usage.model || "?"}, ${usage.promptTokens.toLocaleString("bg-BG")} входни и ${usage.outputTokens.toLocaleString("bg-BG")} изходни токена.` +
+          " Прегледайте разчетените апарати и поправете, ако е нужно.",
+      );
     } catch (err) {
       console.error(err);
-      const busy = /претоварен|лимит|прекъсна|100 секунди/i.test(err.message);
-      setStatus("Грешка: " + err.message + (busy ? " Бутонът „Разчети с AI“ е готов за нов опит; плочките ще се подготвят отново." : ""));
+      const busy = /претоварен|лимит|прекъсна|100 секунди|непълен/i.test(err.message);
+      setStatus("Грешка: " + err.message + (err.partial || "") + (busy ? " Бутонът „Разчети с AI“ е готов за нов опит; плочките ще се подготвят отново." : ""));
     } finally {
       $("dgSend").disabled = false;
     }
