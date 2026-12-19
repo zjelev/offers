@@ -751,6 +751,91 @@
     return out;
   }
 
+  // ------------------------------------------------------------ Оферта от КСС
+
+  // Компактен списък: "PC1–PC8, L1, L2" → съседни номера с еднакъв префикс се свиват в интервал.
+  function compactIds(ids) {
+    const out = [];
+    let run = null;
+    const flush = () => {
+      if (!run) return;
+      out.push(run.n2 - run.n1 >= 2 ? `${run.p}${run.n1}–${run.p}${run.n2}` : run.n1 === run.n2 ? `${run.p}${run.n1}` : `${run.p}${run.n1}, ${run.p}${run.n2}`);
+      run = null;
+    };
+    for (const id of ids) {
+      const m = String(id).match(/^(.*?)(\d+)$/);
+      if (m && run && run.p === m[1] && +m[2] === run.n2 + 1) {
+        run.n2 = +m[2];
+        continue;
+      }
+      flush();
+      if (m) run = { p: m[1], n1: +m[2], n2: +m[2] };
+      else out.push(String(id));
+    }
+    flush();
+    return out.join(", ");
+  }
+
+  // Как е означен апаратът на чертежа: "C60N, 1P, C16 A"
+  function drawnAs(d) {
+    const r = d.kind === "rcd" ? `${d.ratedA} A, ${d.sensitivityMa || 30} mA${d.rcdType ? ", " + d.rcdType : ""}` : d.ratedA ? `${["mcb", "rcbo"].includes(d.kind) ? d.curve : ""}${d.ratedA} A` : "";
+    return [d.model, d.poles, r, d.kind === "spd" ? d.extra : ""].filter(Boolean).join(", ");
+  }
+
+  // Къде е апаратът: изводите (за автомати) или полето / какво защитава.
+  function whereUsed(panel, refs) {
+    const t = tree(panel);
+    const ds = refs.map((r) => t.byRef.get(r)).filter(Boolean);
+    const ids = ds.filter((d) => d.circuit).map((d) => d.circuit.id);
+    if (ids.length === ds.length && ids.length) return "изводи " + compactIds(ids);
+    const parts = [];
+    const rcdKids = ds.filter((d) => d.kind === "rcd").flatMap((d) => t.kids(d.ref).map((k) => k.circuit?.id || k.ref));
+    if (rcdKids.length) parts.push("пред изводи " + compactIds(rcdKids));
+    for (const d of ds) {
+      const kids = t.kids(d.ref);
+      let w;
+      if (d.kind === "rcd") continue;
+      else if (d.kind === "spd") w = "катоден отводител";
+      else if (kids.some((k) => k.kind === "spd")) w = "защита на катодния отводител";
+      else if (d.field) w = (d.parent ? "" : "главен, ") + d.field;
+      else w = d.parent ? "" : "главен";
+      if (w && !parts.includes(w)) parts.push(w);
+    }
+    return parts.join("; ");
+  }
+
+  // Позиции за офертата: само от количествената сметка (bom) по разчетените апарати, с цени от каталога.
+  // Нищо не се добавя „на око“: няма комплекти, диапазони или апарати, които ги няма на схемата.
+  function offer(result, brand, catalog) {
+    const b = catalog.BRANDS[brand] || catalog.BRANDS.schneider;
+    const substitutions = [];
+    const sections = result.panels.map((P) => {
+      const items = kss(P.bom, brand, catalog).map((l) => {
+        let description = (l.article ? l.article + " – " : "") + l.priceDesc;
+        if (l.cat === "device" && l.device) {
+          const where = whereUsed(P.panel, l.refs || []);
+          description += `. На схемата: ${drawnAs(l.device)}${where ? "; " + where : ""}`;
+          if (["mcb", "rcbo", "rcd", "mccb"].includes(l.device.kind) && l.device.ratedA && stdCurrent(l.device.ratedA) !== l.device.ratedA) {
+            substitutions.push(`${P.panel.id}: ${drawnAs(l.device)} → ${stdCurrent(l.device.ratedA)} A (${l.device.ratedA} A не се произвежда в съвременните серии; да се потвърди селективността).`);
+          }
+        }
+        return { description, unit: l.unit, quantity: l.qty, unitPrice: l.unitPrice, estimate: l.estimate };
+      });
+      return { name: `Табло ${P.panel.id} – апаратура ${b.name}`, items };
+    });
+    return { brand: b.name, sections, substitutions };
+  }
+
+  // Брой апарати по вид за проверка спрямо чертежа (използва се и в тестовете).
+  function deviceCounts(panel) {
+    const c = {};
+    for (const d of panel.devices) {
+      const k = d.kind === "mcb" || d.kind === "rcbo" ? `${d.kind} ${d.poles} ${d.curve}${d.ratedA}` : d.kind === "rcd" ? `rcd ${d.poles} ${d.ratedA}A ${d.rcdType}` : `${d.kind} ${d.poles} ${d.ratedA || ""}`.trim();
+      c[k] = (c[k] || 0) + 1;
+    }
+    return c;
+  }
+
   // ------------------------------------------------------------ SVG: разположение
 
   function esc(s) {
@@ -961,7 +1046,7 @@
   }
 
   return {
-    normalize, checks, layout, terminals, wires, labels, bom, kss, analyze,
+    normalize, checks, layout, terminals, wires, labels, bom, kss, offer, deviceCounts, compactIds, analyze,
     svgLayout, svgWiring, describe, parseCable, stdCurrent, wireFor, terminalFor, polesOf, moduleWidth,
     COLORS, COLOR_HEX, STD_CURRENTS,
   };

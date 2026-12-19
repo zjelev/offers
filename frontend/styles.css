@@ -107,6 +107,7 @@ textarea { resize: vertical; }
 .msg.ai { background: var(--ai); align-self: flex-start; }
 .msg.me { background: var(--me); align-self: flex-end; }
 .msg.err { background: #fdecea; color: var(--error); align-self: stretch; max-width: 100%; }
+.msg.warn { background: #fff6dd; color: #7a5a00; align-self: stretch; max-width: 100%; white-space: pre-line; }
 .msg .who { font-size: 0.75rem; font-weight: 700; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; }
 .msg.typing { color: var(--muted); font-style: italic; }
 
