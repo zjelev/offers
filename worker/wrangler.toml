@@ -23,3 +23,11 @@ GEMINI_FALLBACK_MODELS = "gemini-3.6-flash,gemini-3.5-flash-lite"
 # в таблото на Cloudflare → Workers & Pages → offers-worker → Logs.
 [observability]
 enabled = true
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+
+[observability.traces]
+enabled = false
+
